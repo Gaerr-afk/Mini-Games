@@ -1,8 +1,8 @@
-// 장난감 특공대 3 서비스 워커 (v3.11)
+// 장난감 특공대 3 서비스 워커 (v3.12)
 // - 게임 본체(index.html)는 "네트워크 우선": 온라인이면 항상 최신 파일, 오프라인일 때만 저장본 사용
 // - 아이콘·매니페스트는 저장본 우선
 // - 게임 파일을 바꿔도 VERSION 을 안 올려도 최신이 반영됨 (sw.js 자체를 바꿀 때만 VERSION 변경)
-const VERSION = 'toysquad3-v3.11';
+const VERSION = 'toysquad3-v3.12';
 const FILES = ['./', 'index.html', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(VERSION).then(c => Promise.all(FILES.map(f => c.add(new Request(f, { cache: 'reload' })).catch(() => {})))).then(() => self.skipWaiting()));
