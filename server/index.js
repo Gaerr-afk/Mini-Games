@@ -1,4 +1,4 @@
-// 장난감 특공대 2·3 — 경쟁전(병렬 경쟁) + 협동전(v3.4, /coop/*) 중계 서버
+// 장난감 특공대 2·3·4 — 경쟁전(병렬 경쟁) + 협동전(v3.4, /coop/*) + 4탄(v5.0, /t4/room/* · /t4/coop/*) 중계 서버
 // Cloudflare Workers + Durable Objects (SQLite 기반, WebSocket Hibernation API)
 // 인증 없음: 클라이언트가 만든 pid(UUID) + 닉네임으로 식별 (사내 캐주얼 용도)
 import { DurableObject } from 'cloudflare:workers';
@@ -40,6 +40,20 @@ const COOP_SNAP_MAX = 16384;
 const COOP_BURST_S = 2;
 const COOP_END_RAW = 6144;
 
+// ---- 장난감 특공대 4 (v5.0): /t4/* 경로 — 같은 Room·League 클래스, 방 상태에 game:'ts4' 로 구분 ----
+// 2·3탄 방은 game 필드가 없다(기존 저장 상태 그대로). 시즌 기록은 같은 표에 시즌 키 앞에 't4:' 를 붙여 분리
+const GAME_T4 = 'ts4';
+const CFG_V3 = { game: '', heroes: HEROES, themeN: THEME_N, len: MATCH_LEN, deadlineExtra: DEADLINE_EXTRA, voidGt: VOID_GT, scoreCap: SCORE_CAP, maxScore: 1e9, lastPt: SURVIVE_PT, ev: EV_KINDS,
+  coopHeroes: COOP_HEROES, arenaN: COOP_ARENA_N, coopLen: COOP_LEN, coopTmin: COOP_TMIN, coopTmax: COOP_TMAX, coopDeadline: COOP_DEADLINE, seasonPre: '' };
+// 4탄 경쟁전: 같은 스테이지(0~7)·같은 시드로 각자 10방 원정, 제한 18:00, 점수 = 처치 + 방 클리어 + 보스 + 남은 시간 (클라이언트 src/comp.js SCORE)
+// 4탄 협동전: 2~4명이 같은 방에서 10방 (약 15~18분, 보스 방 제한 포함) → 서버 마감은 넉넉히 30분
+const CFG_T4 = { game: GAME_T4, heroes: ['fire', 'water', 'plant', 'star'], themeN: 8, len: 1080, deadlineExtra: 300, voidGt: 20, scoreCap: 1500, maxScore: 60000, lastPt: 1,
+  ev: ['elite', 'midboss', 'boss', 'dead', 'clear', 'room'],
+  coopHeroes: ['fire', 'water', 'plant', 'star'], arenaN: 8, coopLen: 1800, coopTmin: 120, coopTmax: 1830, coopDeadline: 1900, seasonPre: 't4:' };
+const cfgOf = (game) => (game === GAME_T4 ? CFG_T4 : CFG_V3);
+const SEASON_RE = /^(t4:)?\d{4}-\d{2}$/;
+const arenaNOf = (season) => (String(season).startsWith('t4:') ? CFG_T4.arenaN : COOP_ARENA_N);
+
 // ---------------- 공통 유틸 ----------------
 const num = (v, d = 0) => (typeof v === 'number' && Number.isFinite(v) ? v : d);
 const int = (v, a, b, d = a) => Math.max(a, Math.min(b, Math.floor(num(v, d))));
@@ -69,24 +83,30 @@ export default {
     const url = new URL(req.url), origin = req.headers.get('Origin'), ok = originAllowed(origin, env), cors = corsHeaders(origin, ok);
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
     if (!ok) return json({ ok: false, error: 'origin_not_allowed', origin }, 403, cors);
-    const path = url.pathname.replace(/\/+$/, '') || '/';
+    let path = url.pathname.replace(/\/+$/, '') || '/';
+    // 4탄: /t4/health · /t4/season · /t4/room/new · /t4/room/:code · /t4/coop/new · /t4/coop/best · /t4/coop/:code (2·3탄 경로는 그대로)
+    let game = '';
+    if (path === '/t4' || path.startsWith('/t4/')) { game = GAME_T4; path = path.slice(3) || '/'; }
+    const G = cfgOf(game), gq = game ? `&game=${game}` : '';
+    url.searchParams.delete('game');
     try {
-      if (path === '/health' || path === '/') return json({ ok: true, proto: PROTO, dev: env.DEV === '1', season: seasonOf() }, 200, cors);
+      if (path === '/health' || path === '/') return json({ ok: true, proto: PROTO, dev: env.DEV === '1', season: seasonOf(), ...(game ? { game } : {}) }, 200, cors); // 2·3탄 응답은 원본과 같게
       if (path === '/season') {
         let s = url.searchParams.get('s') || seasonOf(); if (!/^\d{4}-\d{2}$/.test(s)) s = seasonOf();
         const pid = url.searchParams.get('pid') || '';
         const stub = env.LEAGUE.get(env.LEAGUE.idFromName('season'));
-        const r = await stub.fetch(`https://league/season?s=${s}&pid=${encodeURIComponent(validPid(pid) ? pid : '')}`);
-        return json(await r.json(), 200, cors);
+        const r = await stub.fetch(`https://league/season?s=${encodeURIComponent(G.seasonPre + s)}&pid=${encodeURIComponent(validPid(pid) ? pid : '')}`);
+        const j = await r.json(); if (game) { j.season = s; j.game = game; }
+        return json(j, 200, cors);
       }
       if (path === '/room/new') {
         // 코드 생성 + 해당 방(Durable Object)을 미리 만들어 둔다 → 없는 코드로는 입장 불가
         for (let i = 0; i < 6; i++) {
           let code = ''; const rnd = crypto.getRandomValues(new Uint8Array(4));
           for (const b of rnd) code += CODE_CHARS[b % CODE_CHARS.length];
-          const r = await env.ROOM.get(env.ROOM.idFromName(code)).fetch('https://room/init', { method: 'POST', body: JSON.stringify({ code }) });
+          const r = await env.ROOM.get(env.ROOM.idFromName(code)).fetch('https://room/init', { method: 'POST', body: JSON.stringify(game ? { code, game } : { code }) });
           const j = await r.json();
-          if (j.ok) return json({ ok: true, code }, 200, cors);
+          if (j.ok) return json({ ok: true, code, ...(game ? { game } : {}) }, 200, cors);
         }
         return json({ ok: false, error: 'no_code' }, 503, cors);
       }
@@ -95,18 +115,19 @@ export default {
           let code = ''; const rnd = crypto.getRandomValues(new Uint8Array(4));
           for (const b of rnd) code += CODE_CHARS[b % CODE_CHARS.length];
           if (code === 'BEST') continue; // /coop/best 와 겹치지 않게
-          const r = await env.ROOM.get(env.ROOM.idFromName(code)).fetch('https://room/init', { method: 'POST', body: JSON.stringify({ code, mode: 'coop' }) });
+          const r = await env.ROOM.get(env.ROOM.idFromName(code)).fetch('https://room/init', { method: 'POST', body: JSON.stringify(game ? { code, mode: 'coop', game } : { code, mode: 'coop' }) });
           const j = await r.json();
-          if (j.ok) return json({ ok: true, code, mode: 'coop' }, 200, cors);
+          if (j.ok) return json({ ok: true, code, mode: 'coop', ...(game ? { game } : {}) }, 200, cors);
         }
         return json({ ok: false, error: 'no_code' }, 503, cors);
       }
       if (path === '/coop/best') {
         let s = url.searchParams.get('s') || seasonOf(); if (!/^\d{4}-\d{2}$/.test(s)) s = seasonOf();
-        const arena = int(+url.searchParams.get('arena'), 0, COOP_ARENA_N - 1, 0);
+        const arena = int(+url.searchParams.get('arena'), 0, G.arenaN - 1, 0);
         const stub = env.LEAGUE.get(env.LEAGUE.idFromName('season'));
-        const r = await stub.fetch(`https://league/coop_best?s=${s}&arena=${arena}`);
-        return json(await r.json(), 200, cors);
+        const r = await stub.fetch(`https://league/coop_best?s=${encodeURIComponent(G.seasonPre + s)}&arena=${arena}`);
+        const j = await r.json(); if (game) { j.season = s; j.game = game; }
+        return json(j, 200, cors);
       }
       const mc = path.match(/^\/coop\/([A-Za-z0-9]{4})$/);
       if (mc) {
@@ -114,7 +135,7 @@ export default {
         if (![...code].every(c => CODE_CHARS.includes(c))) return json({ ok: false, error: 'bad_code' }, 400, cors);
         if ((req.headers.get('Upgrade') || '').toLowerCase() !== 'websocket') return json({ ok: false, error: 'websocket_required' }, 426, cors);
         url.searchParams.delete('mode'); url.searchParams.delete('code');
-        const fwd = new Request(`https://room/ws?mode=coop&code=${code}&${url.searchParams.toString()}`, req);
+        const fwd = new Request(`https://room/ws?mode=coop&code=${code}${gq}&${url.searchParams.toString()}`, req);
         return env.ROOM.get(env.ROOM.idFromName(code)).fetch(fwd);
       }
       const m = path.match(/^\/room\/([A-Za-z0-9]{4})$/);
@@ -123,7 +144,7 @@ export default {
         if (![...code].every(c => CODE_CHARS.includes(c))) return json({ ok: false, error: 'bad_code' }, 400, cors);
         if ((req.headers.get('Upgrade') || '').toLowerCase() !== 'websocket') return json({ ok: false, error: 'websocket_required' }, 426, cors);
         url.searchParams.delete('mode');
-        const fwd = new Request(`https://room/ws?code=${code}&${url.searchParams.toString()}`, req);
+        const fwd = new Request(`https://room/ws?code=${code}${gq}&${url.searchParams.toString()}`, req);
         return env.ROOM.get(env.ROOM.idFromName(code)).fetch(fwd);
       }
       return json({ ok: false, error: 'not_found' }, 404, cors);
@@ -145,7 +166,8 @@ export class Room extends DurableObject {
     ctx.blockConcurrencyWhile(async () => { this.s = (await ctx.storage.get('room')) || null; });
   }
   get dev() { return this.env.DEV === '1'; }
-  fresh(code) { return { v: 1, code, phase: 'lobby', host: null, theme: 0, seed: 0, startAt: 0, len: MATCH_LEN, match: 0, players: {}, last: null, createdAt: Date.now(), n0: 0, lastPid: null, lastAt: 0 }; }
+  get cfg() { return cfgOf(this.s && this.s.game); } // 게임별 규칙 (2·3탄 = CFG_V3, 4탄 = CFG_T4)
+  fresh(code, game) { const s = { v: 1, code, phase: 'lobby', host: null, theme: 0, seed: 0, startAt: 0, len: cfgOf(game).len, match: 0, players: {}, last: null, createdAt: Date.now(), n0: 0, lastPid: null, lastAt: 0 }; if (game) s.game = game; return s; }
   plist() { return Object.values(this.s.players).sort((a, b) => a.j - b.j); }
   sockets(pid) { return this.ctx.getWebSockets(pid); }
   isConn(pid, except) { return this.sockets(pid).some(w => w !== except && w.readyState === 1); }
@@ -169,25 +191,25 @@ export class Room extends DurableObject {
   roomView() {
     const s = this.s;
     if (s.mode === 'coop') return this.coopView();
-    return { code: s.code, phase: s.phase, host: s.host, theme: s.theme, seed: s.seed, startAt: s.startAt, len: s.len, match: s.match, dev: this.dev, max: MAX_PLAYERS,
+    return { code: s.code, phase: s.phase, host: s.host, theme: s.theme, seed: s.seed, startAt: s.startAt, len: s.len, match: s.match, dev: this.dev, max: MAX_PLAYERS, ...(s.game ? { game: s.game } : {}),
       players: this.plist().map(p => ({ pid: p.pid, name: p.name, hero: p.hero, ready: p.ready, conn: this.isConn(p.pid) })) };
   }
   boardView() {
     const now = Date.now();
     return { t: 'board', now, phase: this.s.phase, match: this.s.match,
-      p: this.plist().map(p => { const c = this.isConn(p.pid), fk = this.fkOf(p, now); return { pid: p.pid, name: p.name, hero: p.hero, score: p.score, lv: p.lv, alive: p.alive, gt: Math.round(p.gt * 10) / 10, conn: c, fin: p.fin, fk, gone: fk === 'left' }; }) };
+      p: this.plist().map(p => { const c = this.isConn(p.pid), fk = this.fkOf(p, now), e = { pid: p.pid, name: p.name, hero: p.hero, score: p.score, lv: p.lv, alive: p.alive, gt: Math.round(p.gt * 10) / 10, conn: c, fin: p.fin, fk, gone: fk === 'left' }; if (this.s.game) e.rm = p.rm || 0; return e; }) };
   }
   sendRoom() { this.broadcast({ t: 'room', now: Date.now(), room: this.roomView() }); }
   sendBoard() { this.lastBoard = Date.now(); this.broadcast(this.boardView()); }
-  resetStats(p) { Object.assign(p, { score: 0, lv: 1, kills: 0, alive: true, gt: 0, hp: 100, seq: -1, fin: false, fk: null, quit: false, cleared: false, deadGt: 0, flags: 0, evN: 0, wt: 0, lastStand: false, lastBonus: 0 }); }
+  resetStats(p) { Object.assign(p, { score: 0, lv: 1, kills: 0, alive: true, gt: 0, hp: 100, seq: -1, fin: false, fk: null, quit: false, cleared: false, deadGt: 0, flags: 0, evN: 0, wt: 0, lastStand: false, lastBonus: 0 }); if (this.s && this.s.game) p.rm = 0; }
 
   async fetch(req) {
     const url = new URL(req.url);
     if (url.pathname === '/info') return json({ players: this.s ? Object.keys(this.s.players).length : 0, phase: this.s ? this.s.phase : 'none' });
     if (url.pathname === '/init' && req.method === 'POST') { // /room/new 가 방을 미리 만든다
       if (this.s) return json({ ok: false, error: 'taken' });
-      let code = '', mode = ''; try { const b = await req.json(); code = String(b.code || ''); mode = b.mode === 'coop' ? 'coop' : ''; } catch (e) { /* 무시 */ }
-      this.s = mode === 'coop' ? this.coopFresh(code) : this.fresh(code); await this.save(true); await this.schedule();
+      let code = '', mode = '', game = ''; try { const b = await req.json(); code = String(b.code || ''); mode = b.mode === 'coop' ? 'coop' : ''; game = b.game === GAME_T4 ? GAME_T4 : ''; } catch (e) { /* 무시 */ }
+      this.s = mode === 'coop' ? this.coopFresh(code, game) : this.fresh(code, game); await this.save(true); await this.schedule();
       return json({ ok: true });
     }
     if (url.pathname !== '/ws') return json({ error: 'not_found' }, 404);
@@ -198,6 +220,9 @@ export class Room extends DurableObject {
     if (ver !== PROTO) return reject(4001, 'version', `게임 버전이 서버와 다릅니다 (서버 v${PROTO}). 페이지를 새로고침하세요.`);
     if (!validPid(pid)) return reject(4004, 'bad_pid', '잘못된 접속 정보입니다.');
     if (!this.s) return reject(4005, 'no_room', '방을 찾을 수 없습니다. 코드를 확인하세요.');
+    // 게임 구분: 4탄 클라이언트는 /t4/* 로만 4탄 방에, 2·3탄 클라이언트는 2·3탄 방에만 (방 코드는 모든 게임이 한 공간을 나눠 씀)
+    const gameReq = url.searchParams.get('game') === GAME_T4 ? GAME_T4 : '';
+    if (gameReq !== (this.s.game || '')) return reject(4006, 'wrong_game', gameReq ? '장난감 특공대 4 방이 아닙니다. 코드를 확인하세요.' : '장난감 특공대 4 방입니다. 4탄에서 참가하세요.');
     const coopReq = url.searchParams.get('mode') === 'coop';
     if (coopReq !== (this.s.mode === 'coop')) return reject(4006, 'wrong_mode', coopReq ? '협동전 방이 아닙니다. 코드를 확인하세요.' : '협동전 방입니다. 협동전에서 참가하세요.');
     if (coopReq) return this.coopJoin(url, server, client, reject);
@@ -206,7 +231,7 @@ export class Room extends DurableObject {
     if (!p) {
       if (s.phase !== 'lobby') return reject(4003, 'started', '이미 경기가 시작된 방입니다. 경기가 끝난 뒤 다시 참가하세요.');
       if (Object.keys(s.players).length >= MAX_PLAYERS) return reject(4002, 'full', `방이 가득 찼습니다 (최대 ${MAX_PLAYERS}명).`);
-      p = s.players[pid] = { pid, name: '', hero: 'raccoon', ready: false, j: now, discAt: 0 }; this.resetStats(p);
+      p = s.players[pid] = { pid, name: '', hero: s.game ? this.cfg.heroes[0] : 'raccoon', ready: false, j: now, discAt: 0 }; this.resetStats(p);
     }
     p.name = sanitizeName(url.searchParams.get('name'));
     p.discAt = 0; // 유예 중 재접속: 방장·대원·준비 상태 그대로 복구
@@ -228,12 +253,12 @@ export class Room extends DurableObject {
     let m; try { m = JSON.parse(raw); } catch (e) { return; }
     if (!m || typeof m.t !== 'string') return;
     const s = this.s, p = s.players[a.pid]; if (!p) return;
-    const now = Date.now(), isHost = s.host === p.pid;
+    const now = Date.now(), isHost = s.host === p.pid, C = this.cfg;
     switch (m.t) {
-      case 'hero': if (s.phase === 'lobby' && HEROES.includes(m.hero)) { p.hero = m.hero; await this.save(true); this.sendRoom(); } break;
+      case 'hero': if (s.phase === 'lobby' && C.heroes.includes(m.hero)) { p.hero = m.hero; await this.save(true); this.sendRoom(); } break;
       case 'ready': if (s.phase === 'lobby') { p.ready = !!m.on; await this.save(true); this.sendRoom(); } break;
       case 'name': if (s.phase === 'lobby') { p.name = sanitizeName(m.name); await this.save(true); this.sendRoom(); } break;
-      case 'theme': if (s.phase === 'lobby' && isHost) { s.theme = int(m.theme, 0, THEME_N - 1); await this.save(true); this.sendRoom(); } break;
+      case 'theme': if (s.phase === 'lobby' && isHost) { s.theme = int(m.theme, 0, C.themeN - 1); await this.save(true); this.sendRoom(); } break;
       case 'start': {
         if (s.phase !== 'lobby' || !isHost) return;
         const ps = this.plist().filter(q => this.isConn(q.pid));
@@ -243,7 +268,7 @@ export class Room extends DurableObject {
         p.ready = true;
         s.seed = crypto.getRandomValues(new Uint32Array(1))[0];
         s.startAt = now + COUNTDOWN_MS; s.match++;
-        s.len = this.dev && m.len ? int(m.len, 10, MATCH_LEN) : MATCH_LEN;
+        s.len = this.dev && m.len ? int(m.len, 10, C.len) : C.len;
         for (const q of this.plist()) { this.resetStats(q); q.discAt = 0; }
         s.n0 = this.plist().length; s.lastPid = null; s.lastAt = 0;
         s.phase = 'countdown';
@@ -261,11 +286,12 @@ export class Room extends DurableObject {
         const wall = (now - s.startAt) / 1000;
         if (!this.dev && gt > wall + 10) { p.flags++; return; }
         const dw = p.wt ? (now - p.wt) / 1000 : 1; p.wt = now; // 실제 경과 시간도 상한에 반영 (시작 직후 몰아넣기 방지)
-        const allowed = p.score + SCORE_CAP * Math.max(1, this.dev ? gt - p.gt : Math.min(gt - p.gt, dw + 2));
+        const allowed = Math.min(C.maxScore, p.score + C.scoreCap * Math.max(1, this.dev ? gt - p.gt : Math.min(gt - p.gt, dw + 2)));
         let score = Math.floor(num(m.score, p.score));
         if (score > allowed) { p.flags++; score = Math.floor(allowed); }
         if (score >= p.score) p.score = score;
         p.gt = gt; p.lv = int(m.lv, 1, 999, p.lv); p.kills = int(m.kills, 0, 1e7, p.kills); p.hp = int(m.hp, 0, 1e6, p.hp);
+        if (s.game) p.rm = int(m.rm, 0, 10, p.rm || 0); // 4탄: 현재 방 번호 (점수판 표시용)
         const alive = m.alive !== false;
         if (!alive && p.alive) p.deadGt = gt;
         p.alive = alive;
@@ -279,8 +305,8 @@ export class Room extends DurableObject {
         if (s.phase === 'playing' && !p.fin) { p.fin = true; p.fk = 'giveup'; if (p.alive) { p.alive = false; p.deadGt = p.gt; } this.sendBoard(); await this.save(true); await this.checkEnd(); }
         break;
       case 'ev':
-        if (s.phase !== 'playing' || !EV_KINDS.includes(m.kind) || ++p.evN > 60) return;
-        this.broadcast({ t: 'ev', pid: p.pid, name: p.name, hero: p.hero, kind: m.kind, gt: Math.round(num(m.gt)) }, p.pid);
+        if (s.phase !== 'playing' || !C.ev.includes(m.kind) || ++p.evN > 60) return;
+        this.broadcast({ t: 'ev', pid: p.pid, name: p.name, hero: p.hero, kind: m.kind, gt: Math.round(num(m.gt)), ...(s.game ? { i: int(m.i, 0, 10, 0) } : {}) }, p.pid);
         break;
       case 'leave': ws.serializeAttachment({ pid: null }); try { ws.close(1000, 'leave'); } catch (e) { /* 무시 */ } await this.dropPlayer(p.pid, true); break;
     }
@@ -325,13 +351,13 @@ export class Room extends DurableObject {
     const s = this.s; if (!s) return;
     const now = Date.now(); let t = Infinity;
     if (s.mode === 'coop' && s.phase !== 'lobby') {
-      t = s.startAt + COOP_DEADLINE * 1000;
+      t = s.startAt + this.cfg.coopDeadline * 1000;
       for (const p of this.plist()) if (!p.gone && p.discAt > 0 && !this.isConn(p.pid)) t = Math.min(t, p.discAt + (p.pid === s.host ? COOP_HOST_GRACE_MS : COOP_GUEST_GRACE_MS) + 50);
     } else if (s.phase === 'lobby') {
       for (const p of this.plist()) if (p.discAt > 0 && !this.isConn(p.pid)) t = Math.min(t, p.discAt + LOBBY_GRACE_MS + 50);
       if (!this.plist().length) t = Math.min(t, (s.createdAt || now) + EMPTY_ROOM_MS);
     } else {
-      t = s.startAt + (s.len + DEADLINE_EXTRA) * 1000;
+      t = s.startAt + (s.len + this.cfg.deadlineExtra) * 1000;
       if (s.phase === 'countdown') t = Math.min(t, s.startAt);
       for (const p of this.plist()) if (!p.fin && p.discAt > 0 && !this.isConn(p.pid)) t = Math.min(t, p.discAt + GRACE_MS + 50);
       if (s.lastPid) t = Math.min(t, s.lastAt + LAST_WAIT_MS);
@@ -363,7 +389,7 @@ export class Room extends DurableObject {
   }
   async checkEnd(force) {
     const s = this.s; if (!s || s.phase !== 'playing') return;
-    const now = Date.now(), deadline = s.startAt + (s.len + DEADLINE_EXTRA) * 1000;
+    const now = Date.now(), deadline = s.startAt + (s.len + this.cfg.deadlineExtra) * 1000;
     if (s.lastPid) { // 최후 1인 확정 대기 중
       const w = s.players[s.lastPid];
       if (!w || force || w.fin || now >= s.lastAt + LAST_WAIT_MS || now >= deadline) await this.endMatch('last');
@@ -382,26 +408,26 @@ export class Room extends DurableObject {
     if (done || now >= deadline) await this.endMatch(now >= deadline && !done ? 'deadline' : 'done');
   }
   async endMatch(reason) {
-    const s = this.s, wasCountdown = s.phase === 'countdown'; s.phase = 'ended';
+    const s = this.s, C = this.cfg, wasCountdown = s.phase === 'countdown'; s.phase = 'ended';
     const all = this.plist(), maxGt = all.reduce((a, p) => Math.max(a, p.gt || 0), 0);
     // 시작 직후(게임 시간 20초 미만 · 카운트다운 중) 끝난 경기는 무효: 최후 생존 보너스·시즌 기록 없음
-    if (reason === 'void' || wasCountdown || maxGt < Math.min(VOID_GT, s.len / 2)) reason = 'void';
-    if (reason === 'last') { const w = s.players[s.lastPid]; if (w) { w.lastBonus = Math.max(0, Math.round(s.len - w.gt)) * SURVIVE_PT; w.score += w.lastBonus; w.lastStand = true; } }
+    if (reason === 'void' || wasCountdown || maxGt < Math.min(C.voidGt, s.len / 2)) reason = 'void';
+    if (reason === 'last') { const w = s.players[s.lastPid]; if (w) { w.lastBonus = Math.max(0, Math.round(s.len - w.gt)) * C.lastPt; w.score += w.lastBonus; w.lastStand = true; } }
     s.lastPid = null; s.lastAt = 0;
     const st = (p) => (p.cleared ? 2 : p.alive ? 1 : 0);
     // 최후 1인 종료면 생존자가 점수와 상관없이 1위, 나머지는 점수 순
     const ls = (p) => (reason === 'last' && p.lastStand ? 1 : 0);
     const ps = all.sort((a, b) => ls(b) - ls(a) || b.score - a.score || st(b) - st(a) || (b.alive ? 1e9 : b.deadGt) - (a.alive ? 1e9 : a.deadGt) || a.j - b.j);
-    const ranking = ps.map((p, i) => ({ rank: i + 1, pid: p.pid, name: p.name, hero: p.hero, score: p.score, lv: p.lv, kills: p.kills, alive: p.alive, cleared: p.cleared, gt: Math.round(p.gt), conn: this.isConn(p.pid), fk: this.fkOf(p), lastStand: !!p.lastStand, lastBonus: p.lastBonus || 0 }));
+    const ranking = ps.map((p, i) => ({ rank: i + 1, pid: p.pid, name: p.name, hero: p.hero, score: p.score, lv: p.lv, kills: p.kills, alive: p.alive, cleared: p.cleared, gt: Math.round(p.gt), conn: this.isConn(p.pid), fk: this.fkOf(p), lastStand: !!p.lastStand, lastBonus: p.lastBonus || 0, ...(s.game ? { rm: p.rm || 0 } : {}) }));
     const season = seasonOf(); let recorded = false, stats = {};
     if (reason !== 'void' && (ranking.length >= 2 || this.dev)) {
       try {
-        const r = await this.env.LEAGUE.get(this.env.LEAGUE.idFromName('season')).fetch('https://league/record', { method: 'POST', body: JSON.stringify({ season, n: ranking.length, results: ranking.map(r => ({ pid: r.pid, name: r.name, rank: r.rank, score: r.score })) }) });
+        const r = await this.env.LEAGUE.get(this.env.LEAGUE.idFromName('season')).fetch('https://league/record', { method: 'POST', body: JSON.stringify({ season: C.seasonPre + season, n: ranking.length, results: ranking.map(r => ({ pid: r.pid, name: r.name, rank: r.rank, score: r.score })) }) });
         const j = await r.json(); stats = j.stats || {}; recorded = !!j.ok;
       } catch (e) { /* 기록 실패해도 결과는 보냄 */ }
     }
     for (const r of ranking) r.season = stats[r.pid] || null;
-    const end = { t: 'end', now: Date.now(), code: s.code, match: s.match, reason, season, recorded, n: ranking.length, ranking };
+    const end = { t: 'end', now: Date.now(), code: s.code, match: s.match, reason, season, recorded, n: ranking.length, ranking, ...(s.game ? { game: s.game, theme: s.theme } : {}) };
     s.last = end;
     this.broadcast(end);
     // 재대결을 위해 대기실로 복귀: 직접 나간 대원은 제거, 끊긴 대원은 대기실 유예(재접속하면 결과를 받음)
@@ -416,10 +442,10 @@ export class Room extends DurableObject {
   // ================= 협동전 (mode:'coop') =================
   // 대원 상태: { pid, name, hero, cos, ready, j, discAt, gone, quit }
   //  gone: 경기 중 게스트 유예(30초) 초과 또는 직접 나감 → 이번 경기에는 재참가 불가, 경기가 끝나면 방에서 빠짐
-  coopFresh(code) { return { v: 1, mode: 'coop', code, phase: 'lobby', host: null, arena: 0, seed: 0, startAt: 0, len: COOP_LEN, match: 0, players: {}, start: null, last: null, createdAt: Date.now() }; }
+  coopFresh(code, game) { const s = { v: 1, mode: 'coop', code, phase: 'lobby', host: null, arena: 0, seed: 0, startAt: 0, len: cfgOf(game).coopLen, match: 0, players: {}, start: null, last: null, createdAt: Date.now() }; if (game) s.game = game; return s; }
   coopView() {
     const s = this.s;
-    return { code: s.code, mode: 'coop', phase: s.phase, host: s.host, arena: s.arena, seed: s.seed, startAt: s.startAt, len: s.len, match: s.match, dev: this.dev, max: COOP_MAX,
+    return { code: s.code, mode: 'coop', phase: s.phase, host: s.host, arena: s.arena, seed: s.seed, startAt: s.startAt, len: s.len, match: s.match, dev: this.dev, max: COOP_MAX, ...(s.game ? { game: s.game } : {}),
       players: this.plist().map(p => ({ pid: p.pid, name: p.name, hero: p.hero, cos: p.cos ?? null, ready: p.ready, conn: this.isConn(p.pid), gone: !!p.gone })) };
   }
   presence(pid) {
@@ -433,7 +459,7 @@ export class Room extends DurableObject {
     if (!p) {
       if (s.phase !== 'lobby') return reject(4003, 'started', '이미 경기가 시작된 방입니다. 경기가 끝난 뒤 다시 참가하세요.');
       if (Object.keys(s.players).length >= COOP_MAX) return reject(4002, 'full', `방이 가득 찼습니다 (최대 ${COOP_MAX}명).`);
-      p = s.players[pid] = { pid, name: '', hero: COOP_HEROES[0], cos: null, ready: false, j: now, discAt: 0, gone: false, quit: false };
+      p = s.players[pid] = { pid, name: '', hero: this.cfg.coopHeroes[0], cos: null, ready: false, j: now, discAt: 0, gone: false, quit: false };
     } else if (p.gone) return reject(4003, 'started', '이미 경기가 진행 중입니다. 경기가 끝난 뒤 다시 참가하세요.');
     p.name = sanitizeName(url.searchParams.get('name'));
     p.discAt = 0;
@@ -466,7 +492,7 @@ export class Room extends DurableObject {
     if (raw.length > COOP_LIM.snap[1]) return this.warn(ws, p.pid, 'size', 'msg');
     let m; try { m = JSON.parse(raw); } catch (e) { return; }
     if (!m || typeof m.t !== 'string') return;
-    const now = Date.now(), isHost = s.host === p.pid, playing = s.phase === 'playing';
+    const now = Date.now(), isHost = s.host === p.pid, playing = s.phase === 'playing', C = this.cfg;
     const lim = Object.hasOwn(COOP_LIM, m.t) ? COOP_LIM[m.t] : null;
     if (lim) { // ---- 경기 중 중계 (저장 없음) ----
       if (!playing || p.gone) return this.warn(ws, p.pid, 'perm', m.t);
@@ -498,11 +524,11 @@ export class Room extends DurableObject {
     }
     if (raw.length > (m.t === 'end' ? COOP_END_RAW : 2048)) return this.warn(ws, p.pid, 'size', m.t);
     switch (m.t) {
-      case 'hero': if (s.phase === 'lobby' && COOP_HEROES.includes(m.hero)) { p.hero = m.hero; await this.save(true); this.sendRoom(); } break;
+      case 'hero': if (s.phase === 'lobby' && C.coopHeroes.includes(m.hero)) { p.hero = m.hero; await this.save(true); this.sendRoom(); } break;
       case 'cos': if (s.phase === 'lobby') { const c = m.cos ?? null; if (JSON.stringify(c).length <= 256) { p.cos = c; await this.save(true); this.sendRoom(); } } break;
       case 'ready': if (s.phase === 'lobby') { p.ready = !!m.on; await this.save(true); this.sendRoom(); } break;
       case 'name': if (s.phase === 'lobby') { p.name = sanitizeName(m.name); await this.save(true); this.sendRoom(); } break;
-      case 'arena': if (s.phase === 'lobby' && isHost) { s.arena = int(m.arena, 0, COOP_ARENA_N - 1); await this.save(true); this.sendRoom(); } break;
+      case 'arena': if (s.phase === 'lobby' && isHost) { s.arena = int(m.arena, 0, C.arenaN - 1); await this.save(true); this.sendRoom(); } break;
       case 'start': {
         if (s.phase !== 'lobby' || !isHost) return;
         const ps = this.plist().filter(q => this.isConn(q.pid));
@@ -512,7 +538,7 @@ export class Room extends DurableObject {
         p.ready = true;
         s.seed = crypto.getRandomValues(new Uint32Array(1))[0];
         s.startAt = now + COUNTDOWN_MS; s.match++;
-        s.len = this.dev && m.len ? int(m.len, 10, COOP_LEN) : COOP_LEN;
+        s.len = this.dev && m.len ? int(m.len, 10, C.coopLen) : C.coopLen;
         for (const q of this.plist()) { q.discAt = 0; q.gone = false; q.quit = false; }
         s.phase = 'playing';
         s.start = { seed: s.seed, startAt: s.startAt, arena: s.arena, len: s.len, match: s.match, host: s.host, dev: this.dev,
@@ -549,7 +575,7 @@ export class Room extends DurableObject {
     const s = this.s, now = Date.now(); if (s.phase !== 'playing') return this.schedule();
     const h = s.players[s.host];
     if (!h || (h.discAt > 0 && !this.isConn(h.pid) && now - h.discAt >= COOP_HOST_GRACE_MS)) return this.coopEnd('host_left');
-    if (now >= s.startAt + COOP_DEADLINE * 1000) return this.coopEnd('timeout');
+    if (now >= s.startAt + this.cfg.coopDeadline * 1000) return this.coopEnd('timeout');
     const gone = [];
     for (const p of this.plist()) if (p.pid !== s.host && !p.gone && p.discAt > 0 && !this.isConn(p.pid) && now - p.discAt >= COOP_GUEST_GRACE_MS) { p.gone = true; gone.push(p.pid); }
     if (gone.length) { await this.save(true); for (const pid of gone) this.presence(pid); }
@@ -557,13 +583,13 @@ export class Room extends DurableObject {
   }
   // reason: clear | fail (방장 end) · host_left · timeout
   async coopEnd(reason, m = {}) {
-    const s = this.s, now = Date.now(), st = s.start || { players: [] };
+    const s = this.s, now = Date.now(), st = s.start || { players: [] }, C = this.cfg;
     const clear = reason === 'clear', byHost = reason === 'clear' || reason === 'fail';
     const time = Math.round(num(m.time, -1) * 10) / 10;
     let valid = byHost, why = '';
     if (byHost) {
-      if (!(time >= 0 && time <= COOP_TMAX)) why = 'time';
-      else if (clear && time < COOP_TMIN) why = 'too_fast';
+      if (!(time >= 0 && time <= C.coopTmax)) why = 'time';
+      else if (clear && time < C.coopTmin) why = 'too_fast';
       else if (m.arena !== undefined && int(m.arena, -1, 99, -1) !== s.arena) why = 'arena';
       else if (!this.dev && time > (now - s.startAt) / 1000 + 15) why = 'wall';
       if (why) valid = false;
@@ -574,11 +600,11 @@ export class Room extends DurableObject {
     if (clear && valid && (players.length >= 2 || this.dev)) {
       try {
         const r = await this.env.LEAGUE.get(this.env.LEAGUE.idFromName('season')).fetch('https://league/coop_record', { method: 'POST',
-          body: JSON.stringify({ season, arena: s.arena, time, n: players.length, names: players.map(q => q.name), pids: players.map(q => q.pid) }) });
+          body: JSON.stringify({ season: C.seasonPre + season, arena: s.arena, time, n: players.length, names: players.map(q => q.name), pids: players.map(q => q.pid) }) });
         const j = await r.json(); recorded = !!j.ok; rank = j.rank || 0; best = j.best || [];
       } catch (e) { /* 기록 실패해도 결과는 보냄 */ }
     }
-    const end = { t: 'end', now, code: s.code, match: s.match, reason, clear: clear && valid, time: byHost ? time : 0, arena: s.arena, n: players.length, players, stats, valid, why, season, recorded, rank, best };
+    const end = { t: 'end', now, code: s.code, match: s.match, reason, clear: clear && valid, time: byHost ? time : 0, arena: s.arena, n: players.length, players, stats, valid, why, season, recorded, rank, best, ...(s.game ? { game: s.game } : {}) };
     s.last = end;
     this.broadcast(end);
     // 재도전을 위해 대기실로: 나간·gone 대원 제거, 끊긴 대원은 대기실 유예
@@ -618,7 +644,7 @@ export class League extends DurableObject {
   async fetch(req) {
     const url = new URL(req.url);
     if (url.pathname === '/record' && req.method === 'POST') {
-      const b = await req.json(); const season = /^\d{4}-\d{2}$/.test(b.season) ? b.season : seasonOf(), now = Date.now(), stats = {};
+      const b = await req.json(); const season = SEASON_RE.test(b.season) ? b.season : seasonOf(), now = Date.now(), stats = {};
       for (const r of (b.results || []).slice(0, MAX_PLAYERS)) {
         if (!validPid(r.pid)) continue;
         const rank = int(r.rank, 1, MAX_PLAYERS), score = int(r.score, 0, 1e9);
@@ -632,8 +658,8 @@ export class League extends DurableObject {
       return json({ ok: true, season, stats });
     }
     if (url.pathname === '/coop_record' && req.method === 'POST') {
-      const b = await req.json(); const season = /^\d{4}-\d{2}$/.test(b.season) ? b.season : seasonOf();
-      const arena = int(b.arena, 0, COOP_ARENA_N - 1), time = Math.round(num(b.time) * 10) / 10;
+      const b = await req.json(); const season = SEASON_RE.test(b.season) ? b.season : seasonOf();
+      const arena = int(b.arena, 0, arenaNOf(season) - 1), time = Math.round(num(b.time) * 10) / 10;
       const pids = (b.pids || []).filter(validPid).slice(0, COOP_MAX), names = (b.names || []).slice(0, COOP_MAX).map(sanitizeName);
       if (!pids.length || !(time > 0)) return json({ ok: false, error: 'bad_run' });
       const team = [...pids].sort().join(',');
@@ -643,8 +669,8 @@ export class League extends DurableObject {
       return json({ ok: true, season, arena, rank: (better ? better.c : 0) + 1, teamBest: mine ? mine.t : time, pb: !!mine && mine.t === time, best: this.coopBest(season, arena, 10) });
     }
     if (url.pathname === '/coop_best') {
-      const season = /^\d{4}-\d{2}$/.test(url.searchParams.get('s') || '') ? url.searchParams.get('s') : seasonOf();
-      const arena = int(+url.searchParams.get('arena'), 0, COOP_ARENA_N - 1, 0);
+      const season = SEASON_RE.test(url.searchParams.get('s') || '') ? url.searchParams.get('s') : seasonOf();
+      const arena = int(+url.searchParams.get('arena'), 0, arenaNOf(season) - 1, 0);
       const total = this.sql.exec('SELECT COUNT(DISTINCT team) AS c FROM coop_runs WHERE season = ? AND arena = ?', season, arena).toArray()[0];
       return json({ ok: true, season, arena, best: this.coopBest(season, arena, 50), total: total ? total.c : 0 });
     }
