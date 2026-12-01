@@ -45,11 +45,11 @@ const COOP_END_RAW = 6144;
 const GAME_T4 = 'ts4';
 const CFG_V3 = { game: '', heroes: HEROES, themeN: THEME_N, len: MATCH_LEN, deadlineExtra: DEADLINE_EXTRA, voidGt: VOID_GT, scoreCap: SCORE_CAP, maxScore: 1e9, lastPt: SURVIVE_PT, ev: EV_KINDS,
   coopHeroes: COOP_HEROES, arenaN: COOP_ARENA_N, coopLen: COOP_LEN, coopTmin: COOP_TMIN, coopTmax: COOP_TMAX, coopDeadline: COOP_DEADLINE, seasonPre: '' };
-// 4탄 경쟁전: 같은 스테이지(0~7)·같은 시드로 각자 10방 원정, 제한 18:00, 점수 = 처치 + 방 클리어 + 보스 + 남은 시간 (클라이언트 src/comp.js SCORE)
+// 4탄 경쟁전: 같은 스테이지(0~9, v5.1 빛·암 던전 9·10 추가)·같은 시드로 각자 10방 원정, 제한 18:00, 점수 = 처치 + 방 클리어 + 보스 + 남은 시간 (클라이언트 src/comp.js SCORE)
 // 4탄 협동전: 2~4명이 같은 방에서 10방 (약 15~18분, 보스 방 제한 포함) → 서버 마감은 넉넉히 30분
-const CFG_T4 = { game: GAME_T4, heroes: ['fire', 'water', 'plant', 'star'], themeN: 8, len: 1080, deadlineExtra: 300, voidGt: 20, scoreCap: 1500, maxScore: 60000, lastPt: 1,
+const CFG_T4 = { game: GAME_T4, heroes: ['fire', 'water', 'plant', 'star', 'light', 'dark'], themeN: 10, len: 1080, deadlineExtra: 300, voidGt: 20, scoreCap: 1500, maxScore: 60000, lastPt: 1,
   ev: ['elite', 'midboss', 'boss', 'dead', 'clear', 'room'],
-  coopHeroes: ['fire', 'water', 'plant', 'star'], arenaN: 8, coopLen: 1800, coopTmin: 120, coopTmax: 1830, coopDeadline: 1900, seasonPre: 't4:' };
+  coopHeroes: ['fire', 'water', 'plant', 'star', 'light', 'dark'], arenaN: 10, coopLen: 1800, coopTmin: 120, coopTmax: 1830, coopDeadline: 1900, seasonPre: 't4:' };
 const cfgOf = (game) => (game === GAME_T4 ? CFG_T4 : CFG_V3);
 const SEASON_RE = /^(t4:)?\d{4}-\d{2}$/;
 const arenaNOf = (season) => (String(season).startsWith('t4:') ? CFG_T4.arenaN : COOP_ARENA_N);
