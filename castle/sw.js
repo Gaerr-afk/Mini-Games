@@ -1,30 +1,15 @@
-// 무너지는 성, 움직이는 성 서비스 워커
-// - index.html: 네트워크 우선(온라인이면 최신), 오프라인이면 저장본
-// - 아이콘·폰트 등 기타 파일: 한 번 받으면 저장 후 재사용
-const VERSION = 'castle-m7b';
-const FILES = ['./', 'index.html', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'];
-self.addEventListener('install', e => {
-  e.waitUntil(caches.open(VERSION).then(c => Promise.all(FILES.map(f => c.add(new Request(f, { cache: 'reload' })).catch(() => {})))).then(() => self.skipWaiting()));
-});
-self.addEventListener('activate', e => {
-  e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k.startsWith('castle-') && k !== VERSION).map(k => caches.delete(k)))).then(() => self.clients.claim()));
-});
+// 무너지는 성, 움직이는 성 — 서비스 워커(GitHub Pages /Mini-Games/castle/)
+// 페이지(index.html, 약 7MB 한 파일)는 '네트워크 먼저' — 새 버전을 올리면 바로 받고, 오프라인이면 마지막으로 받은 것.
+// 아이콘·manifest는 '캐시 먼저'. 중계 서버(workers.dev)·글꼴 등 다른 주소 요청은 건드리지 않음(온라인 대전은 늘 네트워크).
+const VER = 'cc-v1';
+const CORE = ['./index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
+self.addEventListener('install', e => { e.waitUntil(caches.open(VER).then(c => c.addAll(CORE)).then(() => self.skipWaiting())); });
+self.addEventListener('activate', e => { e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => (k.startsWith('cc-') || k.startsWith('castle-')) && k !== VER).map(k => caches.delete(k)))).then(() => self.clients.claim())); });
 self.addEventListener('fetch', e => {
-  const req = e.request;
-  if (req.method !== 'GET') return;
-  const u = new URL(req.url);
-  const font = /fonts\.(googleapis|gstatic)\.com$/.test(u.hostname);
-  if (u.origin !== location.origin && !font) return;
-  const isPage = req.mode === 'navigate' || (u.origin === location.origin && /\/(index\.html)?$/.test(u.pathname));
-  if (isPage) {
-    e.respondWith(fetch(req, { cache: 'no-store' }).then(res => {
-      if (res.ok) { const cp = res.clone(); caches.open(VERSION).then(c => c.put('index.html', cp)); }
-      return res;
-    }).catch(() => caches.match('index.html').then(h => h || caches.match('./'))));
+  const r = e.request; if (r.method !== 'GET') return; const u = new URL(r.url); if (u.origin !== location.origin) return;
+  if (r.mode === 'navigate' || u.pathname.endsWith('/index.html') || u.pathname.endsWith('/')) {
+    e.respondWith(fetch(r).then(res => { if (res.ok) { const cp = res.clone(); caches.open(VER).then(c => c.put('./index.html', cp)); } return res; }).catch(() => caches.match('./index.html')));
     return;
   }
-  e.respondWith(caches.match(req, { ignoreSearch: !font }).then(hit => hit || fetch(req).then(res => {
-    if (res.ok || res.type === 'opaque') { const cp = res.clone(); caches.open(VERSION).then(c => c.put(req, cp)); }
-    return res;
-  })));
+  e.respondWith(caches.match(r).then(hit => hit || fetch(r).then(res => { if (res.ok) { const cp = res.clone(); caches.open(VER).then(c => c.put(r, cp)); } return res; })));
 });
