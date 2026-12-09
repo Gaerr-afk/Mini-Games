@@ -1,4 +1,5 @@
 // 장난감 특공대 2·3·4 — 경쟁전(병렬 경쟁) + 협동전(v3.4, /coop/*) + 4탄(v5.0, /t4/room/* · /t4/coop/*) 중계 서버
+// + 무너지는 성, 움직이는 성(/cc/* — 협력 레이드·결투, 같은 Room·League 클래스, game:'cc')
 // Cloudflare Workers + Durable Objects (SQLite 기반, WebSocket Hibernation API)
 // 인증 없음: 클라이언트가 만든 pid(UUID) + 닉네임으로 식별 (사내 캐주얼 용도)
 import { DurableObject } from 'cloudflare:workers';
@@ -51,8 +52,36 @@ const CFG_T4 = { game: GAME_T4, heroes: ['fire', 'water', 'plant', 'star', 'ligh
   ev: ['elite', 'midboss', 'boss', 'dead', 'clear', 'room'],
   coopHeroes: ['fire', 'water', 'plant', 'star', 'light', 'dark'], arenaN: 10, coopLen: 1800, coopTmin: 120, coopTmax: 1830, coopDeadline: 1900, seasonPre: 't4:' };
 const cfgOf = (game) => (game === GAME_T4 ? CFG_T4 : CFG_V3);
-const SEASON_RE = /^(t4:)?\d{4}-\d{2}$/;
-const arenaNOf = (season) => (String(season).startsWith('t4:') ? CFG_T4.arenaN : COOP_ARENA_N);
+const SEASON_RE = /^(t4:|cc:)?\d{4}-\d{2}$/;
+const arenaNOf = (season) => (String(season).startsWith('t4:') ? CFG_T4.arenaN : String(season).startsWith('cc:') ? CC_BOSS_N : COOP_ARENA_N);
+
+// ---- 무너지는 성, 움직이는 성 (cc): /cc/* 경로 — 같은 Room·League 클래스, 방 상태에 game:'cc' 로 구분 ----
+// 협력 레이드(raid: 2~4명, 보스 0~2) · 결투(duel: 정확히 2명). 사람끼리만(봇 없음). 각자 자기 성을 계산하고 보스·결투장은 방장이 계산:
+// 서버는 판 안의 메시지를 해석하지 않고 크기·빈도만 제한해 중계한다(저장하지 않음). 2·3·4탄 경로·응답은 그대로.
+// 흐름: lobby(대기실: 이름·저장본 PG·준비·보스) → start → load(각자 새로 고침해 판을 불러옴 → 'ld') → 모두 오면 go(3·2·1) → playing → end → lobby
+const GAME_CC = 'cc';
+const CC_PROTO = 1;
+const CC_MAX = { raid: 4, duel: 2 };
+const CC_BOSS_N = 3;                 // 레이드 보스 0 늙은 거북 · 1 거인 송장 · 2 검은 왕성 (클라이언트 raid.js ORDER)
+const CC_PG_MAX = 6144;              // 대기실에서 보내는 내 성 저장본(PG) JSON 최대 길이(필요한 칸만 추려 보통 1~2KB)
+const CC_LOAD_MS = 45000;            // start 뒤 판을 불러오는 시간(새로 고침 + 7MB 페이지 + 에셋) — 넘기면 못 온 사람은 빠짐
+const CC_COUNT_MS = 3500;            // 모두 불러오면 3·2·1
+const CC_GUEST_GRACE_MS = 30000;     // 게스트 끊김: 그 성은 30초 동안 그 자리에 멈춰 기다림 → 넘기면 gone(결투는 남은 쪽 승리) — 사용자 결정 2026-12-09
+// 방장 끊김 = 판 끝(사용자 결정). 불러오는 중(load)에는 새로 고침 때문에 끊기므로 CC_LOAD_MS 안에만 다시 오면 됨
+const CC_LEN = { raid: 510, duel: 240 };       // 초: 레이드 준비 30 + 제한 8분 · 결투 4분
+const CC_DEADLINE = { raid: 600, duel: 330 };  // 초: 방장이 end 를 보내지 않아도 go 뒤 이 시간이 지나면 서버가 마감(timeout)
+const CC_TMIN = 60, CC_TMAX = 540;             // 레이드 기록 검사: 클리어 60초 이상 · 전체 9:00 이하
+// 판 안 중계 종류: [초당 허용, 원문(raw) 최대 길이] · 토큰 버킷 2초 분량(COOP_BURST_S)
+//  ev   누구나 → 다른 모두: 내 성 사건 묶음 10Hz(0.1초마다 1개: move ≈ 80B + 그사이 fire·repair·dash·giant·down 등).
+//       무기 6칸 + 괴짜·특수 무구 자동 3 → fire 초당 최대 ≈ 6개(개당 ≈ 160B) → 묶음 평균 < 0.6KB, 한꺼번에 몰려도 ≈ 2KB → 6KB 상한, 10Hz + 지연 여유 = 14/s
+//  to   누구나 → 한 사람: 그 사람 성에 맞힌 hit 묶음(쏜 쪽이 계산: 떨어질 블록 id + 금 간 블록 [id, 양]) — 받는 사람마다 10Hz.
+//       레이드 방장은 보스가 게스트 셋을 함께 때리므로 3 × 10 = 30 → 36/s. 5등급 성 138칸을 한 번에 다 맞혀도 [id,양] ≈ 12B × 138 ≈ 1.7KB → 4KB
+//  cs   누구나 → 다른 모두: 내 성 상태 맞춤(블록 표 [on, 금 간 양] 전체 + 자리) 1Hz + 다시 세움·재접속 때 바로 → 3/s, 138칸 ≈ 1.6KB → 12KB
+//  snap 방장 → 다른 모두: 보스·결투장 상태(레이드 보스 snapshot 자리 — 기본 5Hz, 최대 10Hz) → 12/s, 보스 블록 수백 칸 → 16KB
+// Workers 무료 플랜: 들어오는 WebSocket 메시지 20개 = 요청 1건. 2인 결투 4분 ≈ 2 × 22/s × 240 ≈ 1만 개 ≈ 500건, 4인 레이드 9분 ≈ 4 × 25/s × 540 ≈ 5.4만 개 ≈ 2,700건(하루 10만 건 안)
+const CC_LIM = { ev: [14, 6144], to: [36, 4096], cs: [3, 12288], snap: [12, 16384 + 64] };
+const CC_RAW_MAX = 16384 + 64;
+const CC_LOBBY_RAW = CC_PG_MAX + 256;
 
 // ---------------- 공통 유틸 ----------------
 const num = (v, d = 0) => (typeof v === 'number' && Number.isFinite(v) ? v : d);
@@ -77,6 +106,40 @@ function corsHeaders(origin, ok) {
 }
 const json = (obj, status = 200, extra = {}) => new Response(JSON.stringify(obj), { status, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...extra } });
 
+// ---------------- 무너지는 성(cc) 경로: /cc/health · /cc/room/new?mode=raid|duel · /cc/room/:code (WebSocket) · /cc/best?boss=0~2 ----------------
+async function ccRoute(path, url, req, env, cors) {
+  if (path === '/health' || path === '/') return json({ ok: true, proto: CC_PROTO, dev: env.DEV === '1', season: seasonOf(), game: GAME_CC }, 200, cors);
+  if (path === '/room/new') {
+    const cc = url.searchParams.get('mode') === 'duel' ? 'duel' : 'raid';
+    for (let i = 0; i < 6; i++) {
+      let code = ''; const rnd = crypto.getRandomValues(new Uint8Array(4));
+      for (const b of rnd) code += CODE_CHARS[b % CODE_CHARS.length];
+      if (code === 'BEST') continue;
+      const r = await env.ROOM.get(env.ROOM.idFromName(code)).fetch('https://room/init', { method: 'POST', body: JSON.stringify({ code, game: GAME_CC, cc }) });
+      const j = await r.json();
+      if (j.ok) return json({ ok: true, code, mode: cc, game: GAME_CC }, 200, cors);
+    }
+    return json({ ok: false, error: 'no_code' }, 503, cors);
+  }
+  if (path === '/best') { // 레이드 팀 최단 시간(4탄 /coop/best 방식 · 시즌 키 'cc:' · arena = 보스 번호)
+    let s = url.searchParams.get('s') || seasonOf(); if (!/^\d{4}-\d{2}$/.test(s)) s = seasonOf();
+    const boss = int(+url.searchParams.get('boss'), 0, CC_BOSS_N - 1, 0);
+    const r = await env.LEAGUE.get(env.LEAGUE.idFromName('season')).fetch(`https://league/coop_best?s=${encodeURIComponent('cc:' + s)}&arena=${boss}`);
+    const j = await r.json(); j.season = s; j.game = GAME_CC; j.boss = boss; delete j.arena;
+    return json(j, 200, cors);
+  }
+  const m = path.match(/^\/room\/([A-Za-z0-9]{4})$/);
+  if (m) {
+    const code = m[1].toUpperCase();
+    if (![...code].every(c => CODE_CHARS.includes(c))) return json({ ok: false, error: 'bad_code' }, 400, cors);
+    if ((req.headers.get('Upgrade') || '').toLowerCase() !== 'websocket') return json({ ok: false, error: 'websocket_required' }, 426, cors);
+    for (const k of ['mode', 'code', 'game']) url.searchParams.delete(k);
+    const fwd = new Request(`https://room/ws?code=${code}&game=${GAME_CC}&${url.searchParams.toString()}`, req);
+    return env.ROOM.get(env.ROOM.idFromName(code)).fetch(fwd);
+  }
+  return json({ ok: false, error: 'not_found' }, 404, cors);
+}
+
 // ---------------- Worker 진입점 ----------------
 export default {
   async fetch(req, env) {
@@ -84,6 +147,7 @@ export default {
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
     if (!ok) return json({ ok: false, error: 'origin_not_allowed', origin }, 403, cors);
     let path = url.pathname.replace(/\/+$/, '') || '/';
+    if (path === '/cc' || path.startsWith('/cc/')) { try { return await ccRoute(path.slice(3) || '/', url, req, env, cors); } catch (e) { return json({ ok: false, error: 'server_error', msg: String(e && e.message || e) }, 500, cors); } } // 무너지는 성
     // 4탄: /t4/health · /t4/season · /t4/room/new · /t4/room/:code · /t4/coop/new · /t4/coop/best · /t4/coop/:code (2·3탄 경로는 그대로)
     let game = '';
     if (path === '/t4' || path.startsWith('/t4/')) { game = GAME_T4; path = path.slice(3) || '/'; }
@@ -190,6 +254,7 @@ export class Room extends DurableObject {
   }
   roomView() {
     const s = this.s;
+    if (s.game === GAME_CC) return this.ccView();
     if (s.mode === 'coop') return this.coopView();
     return { code: s.code, phase: s.phase, host: s.host, theme: s.theme, seed: s.seed, startAt: s.startAt, len: s.len, match: s.match, dev: this.dev, max: MAX_PLAYERS, ...(s.game ? { game: s.game } : {}),
       players: this.plist().map(p => ({ pid: p.pid, name: p.name, hero: p.hero, ready: p.ready, conn: this.isConn(p.pid) })) };
@@ -208,8 +273,8 @@ export class Room extends DurableObject {
     if (url.pathname === '/info') return json({ players: this.s ? Object.keys(this.s.players).length : 0, phase: this.s ? this.s.phase : 'none' });
     if (url.pathname === '/init' && req.method === 'POST') { // /room/new 가 방을 미리 만든다
       if (this.s) return json({ ok: false, error: 'taken' });
-      let code = '', mode = '', game = ''; try { const b = await req.json(); code = String(b.code || ''); mode = b.mode === 'coop' ? 'coop' : ''; game = b.game === GAME_T4 ? GAME_T4 : ''; } catch (e) { /* 무시 */ }
-      this.s = mode === 'coop' ? this.coopFresh(code, game) : this.fresh(code, game); await this.save(true); await this.schedule();
+      let code = '', mode = '', game = '', cc = ''; try { const b = await req.json(); code = String(b.code || ''); mode = b.mode === 'coop' ? 'coop' : ''; game = b.game === GAME_T4 ? GAME_T4 : b.game === GAME_CC ? GAME_CC : ''; cc = b.cc; } catch (e) { /* 무시 */ }
+      this.s = game === GAME_CC ? this.ccFresh(code, cc) : mode === 'coop' ? this.coopFresh(code, game) : this.fresh(code, game); await this.save(true); await this.schedule();
       return json({ ok: true });
     }
     if (url.pathname !== '/ws') return json({ error: 'not_found' }, 404);
@@ -221,7 +286,11 @@ export class Room extends DurableObject {
     if (!validPid(pid)) return reject(4004, 'bad_pid', '잘못된 접속 정보입니다.');
     if (!this.s) return reject(4005, 'no_room', '방을 찾을 수 없습니다. 코드를 확인하세요.');
     // 게임 구분: 4탄 클라이언트는 /t4/* 로만 4탄 방에, 2·3탄 클라이언트는 2·3탄 방에만 (방 코드는 모든 게임이 한 공간을 나눠 씀)
-    const gameReq = url.searchParams.get('game') === GAME_T4 ? GAME_T4 : '';
+    const gameReq = url.searchParams.get('game') === GAME_T4 ? GAME_T4 : url.searchParams.get('game') === GAME_CC ? GAME_CC : '';
+    if (gameReq === GAME_CC || this.s.game === GAME_CC) { // 무너지는 성: 이 게임 방끼리만
+      if (gameReq !== this.s.game) return reject(4006, 'wrong_game', gameReq ? '무너지는 성 방이 아닙니다. 코드를 확인하세요.' : '다른 게임의 방입니다. 코드를 확인하세요.');
+      return this.ccJoin(url, server, client, reject);
+    }
     if (gameReq !== (this.s.game || '')) return reject(4006, 'wrong_game', gameReq ? '장난감 특공대 4 방이 아닙니다. 코드를 확인하세요.' : '장난감 특공대 4 방입니다. 4탄에서 참가하세요.');
     const coopReq = url.searchParams.get('mode') === 'coop';
     if (coopReq !== (this.s.mode === 'coop')) return reject(4006, 'wrong_mode', coopReq ? '협동전 방이 아닙니다. 코드를 확인하세요.' : '협동전 방입니다. 협동전에서 참가하세요.');
@@ -248,6 +317,7 @@ export class Room extends DurableObject {
 
   async webSocketMessage(ws, raw) {
     const a = ws.deserializeAttachment(); if (!a || !a.pid || !this.s) return;
+    if (this.s.game === GAME_CC) return this.ccMsg(ws, a, raw);
     if (this.s.mode === 'coop') return this.coopMsg(ws, a, raw);
     if (typeof raw !== 'string' || raw.length > 2048) return;
     let m; try { m = JSON.parse(raw); } catch (e) { return; }
@@ -326,6 +396,7 @@ export class Room extends DurableObject {
   // left: 직접 나감(유예 없음) / 아니면 연결 끊김(유예 후 처리)
   async dropPlayer(pid, left) {
     const s = this.s, p = s && s.players[pid]; if (!p) return;
+    if (s.game === GAME_CC) return this.ccDrop(pid, left);
     if (s.mode === 'coop') return this.coopDrop(pid, left);
     const now = Date.now();
     if (s.phase === 'lobby' || (s.phase === 'countdown' && left)) {
@@ -349,6 +420,7 @@ export class Room extends DurableObject {
 
   async schedule() {
     const s = this.s; if (!s) return;
+    if (s.game === GAME_CC && s.phase !== 'lobby') return this.ccSchedule();
     const now = Date.now(); let t = Infinity;
     if (s.mode === 'coop' && s.phase !== 'lobby') {
       t = s.startAt + this.cfg.coopDeadline * 1000;
@@ -369,6 +441,7 @@ export class Room extends DurableObject {
     const s = this.s; if (!s) return;
     const now = Date.now();
     if (s.phase === 'lobby') return this.lobbySweep();
+    if (s.game === GAME_CC) return this.ccAlarm();
     if (s.mode === 'coop') return this.coopAlarm();
     if (s.phase === 'countdown' && now >= s.startAt) { s.phase = 'playing'; await this.save(true); }
     if (s.phase === 'playing') { this.sendBoard(); await this.checkEnd(); }
@@ -479,8 +552,8 @@ export class Room extends DurableObject {
     this.warnAt.set(k, now); this.send(ws, { t: 'err', code, what, msg: code === 'rate' ? '메시지가 너무 잦아 일부를 버렸습니다.' : code === 'size' ? '메시지가 너무 커서 버렸습니다.' : '지금 보낼 수 없는 메시지입니다.' });
   }
   // 토큰 버킷: 평균 초당 rate 개, 최대 2초 분량까지 몰아서 허용
-  allow(pid, kind, now) {
-    const rate = COOP_LIM[kind][0], cap = rate * COOP_BURST_S, k = pid + kind; let b = this.rl.get(k);
+  allow(pid, kind, now, lim = COOP_LIM[kind]) {
+    const rate = lim[0], cap = rate * COOP_BURST_S, k = pid + kind; let b = this.rl.get(k);
     if (!b) { b = { tok: cap, t: now }; this.rl.set(k, b); }
     b.tok = Math.min(cap, b.tok + (now - b.t) / 1000 * rate); b.t = now;
     if (b.tok < 1) return false;
@@ -610,6 +683,189 @@ export class Room extends DurableObject {
     // 재도전을 위해 대기실로: 나간·gone 대원 제거, 끊긴 대원은 대기실 유예
     s.phase = 'lobby'; s.seed = 0; s.startAt = 0; s.start = null; this.rl.clear();
     for (const p of this.plist()) { p.ready = false; if (p.quit || p.gone) delete s.players[p.pid]; else p.discAt = this.isConn(p.pid) ? 0 : now; }
+    if (!Object.keys(s.players).length) { await this.cleanup(); return; }
+    if (!s.players[s.host] || !this.isConn(s.host)) s.host = this.pickHost() || s.host;
+    await this.save(true); this.sendRoom(); await this.schedule();
+  }
+  // ================= 무너지는 성 (game:'cc') — 협력 레이드·결투 =================
+  // 대원 상태: { pid, name, ready, j, discAt, gone, quit, ld, pg, pw }
+  //  pg: 대기실에서 받은 내 성 저장본(상대 기기가 꼭두 성을 짓는 데 씀) · pw: 전투력 점수(power.js 자리 — 지금은 클라이언트가 1)
+  //  ld: 판을 다 불러옴 · gone: 게스트 끊김 30초 초과 또는 직접 나감 → 이번 판에는 다시 못 들어옴
+  ccFresh(code, cc) { return { v: 1, game: GAME_CC, mode: 'cc', cc: cc === 'duel' ? 'duel' : 'raid', code, phase: 'lobby', host: null, boss: 0, seed: 0, startAt: 0, loadAt: 0, match: 0, players: {}, start: null, last: null, createdAt: Date.now() }; }
+  ccView() {
+    const s = this.s;
+    return { code: s.code, game: GAME_CC, mode: s.cc, phase: s.phase, host: s.host, boss: s.boss, match: s.match, dev: this.dev, max: CC_MAX[s.cc], len: CC_LEN[s.cc],
+      players: this.plist().map(p => ({ pid: p.pid, name: p.name, ready: p.ready, conn: this.isConn(p.pid), gone: !!p.gone, pg: !!p.pg, pw: p.pw || 0, ld: !!p.ld })) };
+  }
+  ccPgs() { const o = {}; for (const p of this.plist()) if (p.pg) o[p.pid] = { d: p.pg, pw: p.pw || 0 }; return o; }
+  async ccJoin(url, server, client, reject) {
+    const s = this.s, pid = url.searchParams.get('pid'), now = Date.now();
+    let p = s.players[pid];
+    if (!p) {
+      if (s.phase !== 'lobby') return reject(4003, 'started', '이미 판이 시작된 방입니다. 판이 끝난 뒤 다시 들어오세요.');
+      if (Object.keys(s.players).length >= CC_MAX[s.cc]) return reject(4002, 'full', `방이 가득 찼습니다 (최대 ${CC_MAX[s.cc]}명).`);
+      p = s.players[pid] = { pid, name: '', ready: false, j: now, discAt: 0, gone: false, quit: false, ld: false, pg: null, pw: 0 };
+    } else if (p.gone) return reject(4003, 'gone', '이번 판에서 빠졌습니다. 판이 끝난 뒤 다시 들어오세요.');
+    p.name = sanitizeName(url.searchParams.get('name'));
+    p.discAt = 0;
+    for (const old of this.sockets(pid)) { old.serializeAttachment({ pid: null }); this.send(old, { t: 'err', code: 'replaced', msg: '다른 창에서 같은 성으로 들어와 이 연결을 닫았습니다.' }); try { old.close(4009, 'replaced'); } catch (e) { /* 무시 */ } }
+    this.ctx.acceptWebSocket(server, [pid]); server.serializeAttachment({ pid });
+    if (!s.host || !s.players[s.host]) s.host = pid;
+    await this.save(true);
+    this.send(server, { t: 'welcome', v: CC_PROTO, game: GAME_CC, now, pid, room: this.ccView(), pgs: this.ccPgs(), start: s.phase !== 'lobby' ? s.start : null, startAt: s.phase === 'playing' ? s.startAt : 0, last: s.last });
+    if (s.phase === 'lobby') this.sendRoom(); else this.presence(pid);
+    await this.schedule();
+    return new Response(null, { status: 101, webSocket: client });
+  }
+  async ccMsg(ws, a, raw) {
+    if (typeof raw !== 'string') return;
+    const s = this.s, p = s.players[a.pid]; if (!p) return;
+    if (raw.length > CC_RAW_MAX) return this.warn(ws, p.pid, 'size', 'msg');
+    let m; try { m = JSON.parse(raw); } catch (e) { return; }
+    if (!m || typeof m.t !== 'string') return;
+    const now = Date.now(), isHost = s.host === p.pid, playing = s.phase === 'playing';
+    const lim = Object.hasOwn(CC_LIM, m.t) ? CC_LIM[m.t] : null;
+    if (lim) { // ---- 판 안 중계 (저장 없음) ----
+      if (!playing || p.gone) return this.warn(ws, p.pid, 'perm', m.t);
+      if (raw.length > lim[1]) return this.warn(ws, p.pid, 'size', m.t);
+      if (m.t === 'snap' && !isHost) return this.warn(ws, p.pid, 'perm', m.t);
+      if (m.t === 'to') {
+        const q = typeof m.pid === 'string' && s.players[m.pid];
+        if (!q || q.pid === p.pid || q.gone) return this.warn(ws, p.pid, 'perm', m.t);
+        if (!this.allow(p.pid, 'to', now, CC_LIM.to)) return this.warn(ws, p.pid, 'rate', m.t);
+        const msg = JSON.stringify({ t: 'to', from: p.pid, d: m.d ?? null });
+        for (const w of this.sockets(q.pid)) { try { w.send(msg); } catch (e) { /* 무시 */ } }
+        return;
+      }
+      if (!this.allow(p.pid, m.t, now, lim)) return this.warn(ws, p.pid, 'rate', m.t);
+      return this.broadcast({ t: m.t, from: p.pid, d: m.d ?? null }, p.pid);
+    }
+    if (raw.length > (m.t === 'pg' ? CC_LOBBY_RAW : m.t === 'end' ? COOP_END_RAW : 2048)) return this.warn(ws, p.pid, 'size', m.t);
+    const lobby = s.phase === 'lobby';
+    switch (m.t) {
+      case 'name': if (lobby) { p.name = sanitizeName(m.name); await this.save(true); this.sendRoom(); } break;
+      case 'pg': if (lobby && m.d && typeof m.d === 'object' && JSON.stringify(m.d).length <= CC_PG_MAX) {
+        p.pg = m.d; p.pw = Math.max(0, Math.min(1e9, num(m.pw, 0))); await this.save(true);
+        this.broadcast({ t: 'pg', pid: p.pid, d: p.pg, pw: p.pw }, p.pid); this.sendRoom(); } break;
+      case 'ready': if (lobby) { p.ready = !!m.on && !!p.pg; await this.save(true); this.sendRoom(); } break;
+      case 'boss': if (lobby && isHost && s.cc === 'raid') { s.boss = int(m.boss, 0, CC_BOSS_N - 1); await this.save(true); this.sendRoom(); } break;
+      case 'start': {
+        if (!lobby || !isHost) return;
+        const ps = this.plist().filter(q => this.isConn(q.pid)), need = s.cc === 'duel' ? 2 : 2;
+        if (ps.length < need && !this.dev) return this.send(ws, { t: 'err', code: 'need2', msg: s.cc === 'duel' ? '결투는 두 사람이 있어야 시작할 수 있습니다.' : '2명 이상 모여야 시작할 수 있습니다.' });
+        if (s.cc === 'duel' && ps.length > 2) return this.send(ws, { t: 'err', code: 'full', msg: '결투는 두 사람만 할 수 있습니다.' });
+        if (ps.some(q => !q.pg)) return this.send(ws, { t: 'err', code: 'nopg', msg: '성 정보를 아직 받지 못한 사람이 있습니다.' });
+        if (ps.some(q => q.pid !== p.pid && !q.ready)) return this.send(ws, { t: 'err', code: 'notready', msg: '모두 준비해야 시작할 수 있습니다.' });
+        for (const q of this.plist()) if (!this.isConn(q.pid)) delete s.players[q.pid];
+        p.ready = true;
+        s.seed = crypto.getRandomValues(new Uint32Array(1))[0]; s.match++; s.phase = 'load'; s.loadAt = now; s.startAt = 0;
+        for (const q of this.plist()) { q.discAt = 0; q.gone = false; q.quit = false; q.ld = false; }
+        s.start = { match: s.match, mode: s.cc, boss: s.boss, host: s.host, seed: s.seed, len: CC_LEN[s.cc], dev: this.dev, loadMs: CC_LOAD_MS,
+          players: this.plist().map((q, i) => ({ pid: q.pid, name: q.name, seat: i, pg: q.pg, pw: q.pw || 0 })) };
+        this.rl.clear();
+        await this.save(true);
+        this.broadcast({ t: 'start', now, ...s.start, room: this.ccView() });
+        await this.schedule();
+        break;
+      }
+      case 'ld': // 판을 다 불러옴(새로 고침 뒤 다시 접속) — 판 중에 다시 들어온 사람에게는 go 를 바로
+        if (s.phase === 'load' && !p.gone) { p.ld = true; await this.save(true); this.presence(p.pid); if (this.plist().every(q => q.gone || q.ld)) await this.ccGo(); }
+        else if (playing && !p.gone) { p.ld = true; this.send(ws, { t: 'go', now, startAt: s.startAt, late: true }); }
+        break;
+      case 'end': if (playing && isHost) await this.ccEnd('done', m); break;
+      case 'leave': ws.serializeAttachment({ pid: null }); try { ws.close(1000, 'leave'); } catch (e) { /* 무시 */ } await this.ccDrop(p.pid, true); break;
+    }
+  }
+  async ccGo() {
+    const s = this.s, now = Date.now(); s.phase = 'playing'; s.startAt = now + CC_COUNT_MS; this.rl.clear();
+    await this.save(true); this.broadcast({ t: 'go', now, startAt: s.startAt, room: this.ccView() }); await this.schedule();
+  }
+  // left: 직접 나감 / 아니면 연결 끊김(게스트 30초 유예, 방장은 판 끝)
+  async ccDrop(pid, left) {
+    const s = this.s, p = s && s.players[pid]; if (!p) return;
+    const now = Date.now();
+    if (s.phase === 'lobby') {
+      if (!left) { p.discAt = now; await this.save(true); this.sendRoom(); await this.schedule(); return; }
+      delete s.players[pid];
+      if (s.host === pid || !s.players[s.host]) s.host = this.pickHost(pid);
+      if (!Object.keys(s.players).length) { await this.cleanup(); return; }
+      await this.save(true); this.sendRoom(); await this.schedule(); return;
+    }
+    if (pid === s.host) {
+      if (left || s.phase === 'playing') { p.quit = !!left; return this.ccEnd('host_left'); }
+      p.discAt = now; await this.save(true); this.presence(pid); await this.schedule(); return; // 불러오는 중(새로 고침)
+    }
+    p.discAt = now; if (left) { p.gone = true; p.quit = true; }
+    await this.save(true); this.presence(pid);
+    if (p.gone && s.phase === 'playing' && s.cc === 'duel') return this.ccEnd('gone');
+    if (p.gone && s.phase === 'load' && this.plist().every(q => q.gone || q.ld)) return this.ccGo();
+    await this.schedule();
+  }
+  async ccSchedule() {
+    const s = this.s, now = Date.now();
+    let t = s.phase === 'load' ? s.loadAt + CC_LOAD_MS + 50 : s.startAt + CC_DEADLINE[s.cc] * 1000;
+    for (const p of this.plist()) if (p.pid !== s.host && !p.gone && p.discAt > 0 && !this.isConn(p.pid)) t = Math.min(t, p.discAt + CC_GUEST_GRACE_MS + 50);
+    await this.ctx.storage.setAlarm(Math.max(t, now + 50));
+  }
+  async ccAlarm() {
+    const s = this.s, now = Date.now();
+    const gone = [];
+    for (const p of this.plist()) if (p.pid !== s.host && !p.gone && p.discAt > 0 && !this.isConn(p.pid) && now - p.discAt >= CC_GUEST_GRACE_MS) { p.gone = true; gone.push(p.pid); }
+    if (s.phase === 'load' && now >= s.loadAt + CC_LOAD_MS) {
+      const h = s.players[s.host];
+      if (!h || !h.ld || !this.isConn(h.pid)) return this.ccEnd('host_left');
+      for (const p of this.plist()) if (!p.gone && !p.ld) { p.gone = true; gone.push(p.pid); }
+    }
+    if (gone.length) { await this.save(true); for (const pid of gone) this.presence(pid); }
+    if (s.phase === 'load') {
+      const live = this.plist().filter(q => !q.gone);
+      if (now >= s.loadAt + CC_LOAD_MS && live.length < 2 && !this.dev) return this.ccEnd('void');
+      if (this.plist().every(q => q.gone || q.ld)) return this.ccGo();
+      return this.schedule();
+    }
+    if (s.phase !== 'playing') return this.schedule();
+    if (s.cc === 'duel' && gone.length) return this.ccEnd('gone');
+    if (now >= s.startAt + CC_DEADLINE[s.cc] * 1000) return this.ccEnd('timeout');
+    await this.schedule();
+  }
+  // reason: done(방장 end) · host_left · gone(결투 상대 빠짐) · timeout · void
+  // 레이드 m = { clear, time, stats } · 결투 m = { winner: pid|null, why, stats }
+  async ccEnd(reason, m = {}) {
+    const s = this.s, now = Date.now(), st = s.start || { players: [] };
+    const players = st.players.map(q => ({ pid: q.pid, name: (s.players[q.pid] || q).name, gone: !!(s.players[q.pid] || {}).gone }));
+    let clear = false, time = 0, valid = reason === 'done', why = '', winner = null, recorded = false, rank = 0, best = [];
+    const season = seasonOf();
+    let stats = m.stats ?? null; if (stats !== null && JSON.stringify(stats).length > 4096) stats = null;
+    if (s.cc === 'raid') {
+      clear = reason === 'done' && !!m.clear; time = Math.round(num(m.time, -1) * 10) / 10;
+      if (reason === 'done') {
+        if (!(time >= 0 && time <= CC_TMAX)) why = 'time';
+        else if (clear && time < CC_TMIN) why = 'too_fast';
+        else if (!this.dev && time > (now - s.startAt) / 1000 + 15) why = 'wall';
+        if (why) valid = false;
+      }
+      if (clear && valid && (players.length >= 2 || this.dev)) {
+        try {
+          const r = await this.env.LEAGUE.get(this.env.LEAGUE.idFromName('season')).fetch('https://league/coop_record', { method: 'POST',
+            body: JSON.stringify({ season: 'cc:' + season, arena: s.boss, time, n: players.length, names: players.map(q => q.name), pids: players.map(q => q.pid) }) });
+          const j = await r.json(); recorded = !!j.ok; rank = j.rank || 0; best = j.best || [];
+        } catch (e) { /* 기록 실패해도 결과는 보냄 */ }
+      }
+      if (!clear) time = reason === 'done' ? Math.max(0, time) : 0;
+    } else {
+      const other = players.find(q => q.pid !== s.host);
+      if (reason === 'done') winner = players.some(q => q.pid === m.winner) ? m.winner : null;
+      else if (reason === 'host_left') winner = other && !other.gone ? other.pid : null; // 결투는 남은 쪽 승리
+      else if (reason === 'gone') winner = s.host;
+      why = reason === 'done' ? String(m.why || '').slice(0, 24) : '';
+    }
+    // win: 방장이 알린 승패(화면용) · clear: 기록 검사를 통과한 클리어(기록용)
+    const end = { t: 'end', now, game: GAME_CC, mode: s.cc, code: s.code, match: s.match, reason, boss: s.boss, win: s.cc === 'raid' ? clear : null, clear: clear && valid, time, winner, players, stats, valid, why, season, recorded, rank, best };
+    s.last = end;
+    this.broadcast(end);
+    // 다시 하기 위해 대기실로: 나간·gone 대원 제거, 끊긴 대원은 대기실 유예 · 저장본(pg)은 그대로 두고 준비만 풂
+    s.phase = 'lobby'; s.seed = 0; s.startAt = 0; s.loadAt = 0; s.start = null; this.rl.clear();
+    for (const p of this.plist()) { p.ready = false; p.ld = false; if (p.quit || p.gone) delete s.players[p.pid]; else p.discAt = this.isConn(p.pid) ? 0 : now; }
     if (!Object.keys(s.players).length) { await this.cleanup(); return; }
     if (!s.players[s.host] || !this.isConn(s.host)) s.host = this.pickHost() || s.host;
     await this.save(true); this.sendRoom(); await this.schedule();
